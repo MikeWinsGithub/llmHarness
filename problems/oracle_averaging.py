@@ -10,6 +10,8 @@ Instances  = deterministic oracle algorithms f
 
 import hashlib
 import signal
+import threading
+import time
 import numpy as np
 from .base import Problem, EvalResult
 
@@ -174,11 +176,19 @@ def run_evaluation(
     def _alarm_handler(signum, frame):
         raise _EvalTimeout()
 
-    old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
-    signal.alarm(timeout)
+    # SIGALRM handlers can only be installed from the main thread. Flask
+    # serves requests from worker threads, so there fall back to checking
+    # the deadline between trials.
+    use_alarm = threading.current_thread() is threading.main_thread()
+    deadline = time.monotonic() + timeout
+    if use_alarm:
+        old_handler = signal.signal(signal.SIGALRM, _alarm_handler)
+        signal.alarm(timeout)
 
     try:
         for trial in range(num_oracle_samples):
+            if not use_alarm and time.monotonic() > deadline:
+                break
             oracle_seed = rng.integers(0, 2**62)
             # Use a separate oracle to compute F_true without revealing values
             truth_oracle = Oracle(rng=np.random.default_rng(oracle_seed))
@@ -205,8 +215,9 @@ def run_evaluation(
     except _EvalTimeout:
         pass
     finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, old_handler)
+        if use_alarm:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, old_handler)
 
     if trials_completed == 0:
         return EvalResult(
